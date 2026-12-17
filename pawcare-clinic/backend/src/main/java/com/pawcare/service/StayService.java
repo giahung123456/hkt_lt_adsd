@@ -1,5 +1,6 @@
 package com.pawcare.service;
 
+import com.pawcare.dto.CompleteStayRequest;
 import com.pawcare.dto.CreateStayRequest;
 import com.pawcare.dto.RescheduleStayRequest;
 import com.pawcare.exception.ApiException;
@@ -16,6 +17,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.time.format.ResolverStyle;
 import java.time.temporal.ChronoUnit;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -28,6 +30,8 @@ import org.springframework.transaction.annotation.Transactional;
 public class StayService {
   public static final int MAX_CAPACITY_PER_TYPE = 4;
   public static final int MAX_RESCHEDULE_COUNT = 2;
+  public static final String LOYALTY_CODE_PAW10 = "PAW10";
+  public static final int MAX_LOYALTY_DISCOUNT = 100000;
 
   private static final DateTimeFormatter STRICT_DATE_FORMATTER =
       DateTimeFormatter.ofPattern("uuuu-MM-dd").withResolverStyle(ResolverStyle.STRICT);
@@ -161,6 +165,85 @@ public class StayService {
       throw new ApiException(HttpStatus.NOT_FOUND, "Stay not found");
     }
     return rescheduleLogRepository.findByStayIdOrderByIdAsc(stayId);
+  }
+
+  @Transactional
+  public Stay completeStay(Long stayId, CompleteStayRequest request) {
+    Stay stay = stayRepository.findById(stayId)
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Stay not found"));
+    if (stay.getStatus() != StayStatus.BOOKED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only BOOKED stays can be completed");
+    }
+
+    LocalDate today = getToday();
+    if (stay.getCheckInDate().isAfter(today)) {
+      throw new ApiException(HttpStatus.CONFLICT, "Cannot complete a stay before its check-in date");
+    }
+
+    int discount = 0;
+    String rawCode = (request == null) ? null : request.getLoyaltyCode();
+    if (rawCode != null && !rawCode.trim().isEmpty()) {
+      String code = rawCode.trim();
+      if (!LOYALTY_CODE_PAW10.equals(code)) {
+        throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid loyaltyCode");
+      }
+      if (stay.getNights() < 2) {
+        throw new ApiException(HttpStatus.BAD_REQUEST, "PAW10 requires at least 2 nights");
+      }
+      int rawDiscount = BigDecimal.valueOf(stay.getTotalPrice())
+          .multiply(BigDecimal.valueOf(10))
+          .divide(BigDecimal.valueOf(100), 0, RoundingMode.HALF_UP)
+          .intValueExact();
+      discount = Math.min(rawDiscount, MAX_LOYALTY_DISCOUNT);
+    }
+
+    int finalAmount = stay.getTotalPrice() + stay.getTotalFee() - discount;
+    stay.setDiscount(discount);
+    stay.setFinalAmount(finalAmount);
+    stay.setStatus(StayStatus.COMPLETED);
+    stay.setCompletedDate(today);
+    return stayRepository.save(stay);
+  }
+
+  public Map<String, Object> getDailyReport(String rawDate) {
+    LocalDate targetDate = parseStrictDate(rawDate, "date");
+
+    long smallBooked = stayRepository.countByCheckInDateAndKennelTypeAndStatus(
+        targetDate, KennelType.SMALL, StayStatus.BOOKED);
+    long largeBooked = stayRepository.countByCheckInDateAndKennelTypeAndStatus(
+        targetDate, KennelType.LARGE, StayStatus.BOOKED);
+
+    Map<String, Object> smallCapacity = new LinkedHashMap<>();
+    smallCapacity.put("booked", smallBooked);
+    smallCapacity.put("available", Math.max(0, MAX_CAPACITY_PER_TYPE - smallBooked));
+
+    Map<String, Object> largeCapacity = new LinkedHashMap<>();
+    largeCapacity.put("booked", largeBooked);
+    largeCapacity.put("available", Math.max(0, MAX_CAPACITY_PER_TYPE - largeBooked));
+
+    Map<String, Object> capacity = new LinkedHashMap<>();
+    capacity.put("maxPerType", MAX_CAPACITY_PER_TYPE);
+    capacity.put("small", smallCapacity);
+    capacity.put("large", largeCapacity);
+
+    List<Stay> completedStays = stayRepository.findByCompletedDateAndStatus(targetDate, StayStatus.COMPLETED);
+    int totalPrice = completedStays.stream().mapToInt(Stay::getTotalPrice).sum();
+    int totalFee = completedStays.stream().mapToInt(Stay::getTotalFee).sum();
+    int totalDiscount = completedStays.stream().mapToInt(Stay::getDiscount).sum();
+    int totalFinalAmount = completedStays.stream().mapToInt(Stay::getFinalAmount).sum();
+
+    Map<String, Object> revenue = new LinkedHashMap<>();
+    revenue.put("completedCount", completedStays.size());
+    revenue.put("totalPrice", totalPrice);
+    revenue.put("totalFee", totalFee);
+    revenue.put("totalDiscount", totalDiscount);
+    revenue.put("totalFinalAmount", totalFinalAmount);
+
+    Map<String, Object> report = new LinkedHashMap<>();
+    report.put("date", targetDate.toString());
+    report.put("capacity", capacity);
+    report.put("revenue", revenue);
+    return report;
   }
 
   public Stay createStay(CreateStayRequest request) {
