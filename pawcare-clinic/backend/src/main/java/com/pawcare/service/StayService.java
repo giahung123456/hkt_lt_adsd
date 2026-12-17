@@ -9,9 +9,11 @@ import com.pawcare.repository.StayRepository;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.List;
+import java.util.Locale;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class StayService {
@@ -42,13 +44,36 @@ public class StayService {
     }
   }
 
-  public List<Stay> listStays(String statusFilter) {
+  public List<Stay> listStays(String statusFilter, String petNameFilter) {
     List<Stay> stays = stayRepository.findAllByOrderByIdAsc();
-    if (statusFilter != null && !statusFilter.isEmpty()) {
-      StayStatus targetStatus = StayStatus.valueOf(statusFilter);
+    if (statusFilter != null && !statusFilter.isBlank()) {
+      StayStatus targetStatus;
+      try {
+        targetStatus = StayStatus.valueOf(statusFilter.trim());
+      } catch (IllegalArgumentException ex) {
+        throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid status. Must be BOOKED, CANCELLED, or COMPLETED");
+      }
       stays = stays.stream().filter(stay -> stay.getStatus() == targetStatus).toList();
     }
+    if (petNameFilter != null && !petNameFilter.trim().isEmpty()) {
+      String query = petNameFilter.trim().toLowerCase(Locale.ROOT);
+      stays = stays.stream()
+          .filter(stay -> stay.getPetName() != null
+              && stay.getPetName().toLowerCase(Locale.ROOT).contains(query))
+          .toList();
+    }
     return stays;
+  }
+
+  @Transactional
+  public Stay cancelStay(Long stayId) {
+    Stay stay = stayRepository.findById(stayId)
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Stay not found"));
+    if (stay.getStatus() != StayStatus.BOOKED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only BOOKED stays can be cancelled");
+    }
+    stay.setStatus(StayStatus.CANCELLED);
+    return stayRepository.save(stay);
   }
 
   public Stay createStay(CreateStayRequest request) {
